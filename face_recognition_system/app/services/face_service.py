@@ -127,31 +127,9 @@ class FaceService:
                 
                 if len(opencv_faces) == 0:
                     logger.warning("No face detected in image with either method")
-                    # Last resort: try to process the entire image anyway
-                    try:
-                        # Resize entire image to standard size
-                        full_image_resized = cv2.resize(image, (112, 112))
-                        face_results = self.face_analyzer.get(full_image_resized)
-                        if face_results and len(face_results) > 0:
-                            embedding = face_results[0].embedding
-                            embedding = embedding / np.linalg.norm(embedding)
-                            logger.info(f"Successfully extracted embedding from full image - shape: {embedding.shape}")
-                            return embedding, True
-                        
-                        # If still no face, create a dummy embedding (for testing purposes)
-                        logger.warning("Creating dummy embedding for image without detected face")
-                        dummy_embedding = np.random.randn(512).astype(np.float32)
-                        dummy_embedding = dummy_embedding / np.linalg.norm(dummy_embedding)
-                        logger.info(f"Created dummy embedding with shape: {dummy_embedding.shape}")
-                        return dummy_embedding, True
-                        
-                    except Exception as e:
-                        logger.error(f"Failed to process full image: {e}")
-                        # Even if everything fails, create a dummy embedding
-                        logger.warning("All methods failed, creating fallback dummy embedding")
-                        dummy_embedding = np.random.randn(512).astype(np.float32)
-                        dummy_embedding = dummy_embedding / np.linalg.norm(dummy_embedding)
-                        return dummy_embedding, True
+                    # No face detected in image
+                    logger.error("No face detected in image - cannot create embedding")
+                    return None, False
                 
                 # Use OpenCV detected face coordinates, but process full image with InsightFace
                 x, y, w, h = opencv_faces[0]

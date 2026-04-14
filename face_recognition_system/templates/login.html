@@ -162,7 +162,7 @@
                     successMsg.style.display = 'block';
                     
                     setTimeout(() => {
-                        window.location.href = '/';
+                        window.location.href = '/?token=' + data.access_token;
                     }, 1000);
                 } else {
                     errorMsg.textContent = data.detail || 'Login xatosi!';

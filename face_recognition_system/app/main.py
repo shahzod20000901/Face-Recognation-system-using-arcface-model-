@@ -2,11 +2,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 import logging
 import os
 
 from app.api.auth import router as auth_router
+from app.core.auth import verify_token
 from app.api.persons import router as persons_router
 from app.api.departments import router as departments_router
 from app.api.faces import router as faces_router
@@ -52,7 +53,27 @@ app.include_router(faces_router)
 
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request):
-    """Main web interface"""
+    """Main web interface - requires authentication"""
+    # Check for authentication token
+    auth_header = request.headers.get("Authorization")
+    token = None
+    
+    if auth_header and auth_header.startswith("Bearer "):
+        token = auth_header.split(" ")[1]
+    else:
+        # Check query params for token
+        token = request.query_params.get("token")
+    
+    # Verify token
+    if not token:
+        return RedirectResponse(url="/auth/login", status_code=302)
+    
+    try:
+        verify_token(token)
+    except HTTPException:
+        return RedirectResponse(url="/auth/login", status_code=302)
+    
+    # User is authenticated, return main page
     return """
 <!DOCTYPE html>
 <html lang="uz">
@@ -405,8 +426,36 @@ async def read_root(request: Request):
     <script>
         let authToken = null;
 
-        // Login functionality
+        // Check for token in URL and localStorage on page load
         document.addEventListener('DOMContentLoaded', function() {
+            // Check URL for token
+            const urlParams = new URLSearchParams(window.location.search);
+            const tokenFromUrl = urlParams.get('token');
+            
+            if (tokenFromUrl) {
+                // Save token to localStorage
+                localStorage.setItem('access_token', tokenFromUrl);
+                // Remove token from URL (clean URL)
+                window.history.replaceState({}, document.title, window.location.pathname);
+            }
+            
+            // Get token from localStorage
+            authToken = localStorage.getItem('access_token');
+            
+            if (authToken) {
+                console.log('Token found, showing main section');
+                document.getElementById('loginSection').style.display = 'none';
+                document.getElementById('mainSection').style.display = 'block';
+                // Load data
+                loadDepartments();
+                loadPersons();
+                loadStats();
+            } else {
+                console.log('No token found, showing login section');
+                window.location.href = '/auth/login';
+                return;
+            }
+            
             console.log('DOM loaded');
             
             const loginForm = document.getElementById('loginForm');

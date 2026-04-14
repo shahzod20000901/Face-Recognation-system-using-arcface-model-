@@ -29,6 +29,12 @@ class UserResponse(BaseModel):
     username: str
 
 
+@router.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    """Serve login page"""
+    return templates.TemplateResponse("login.html", {"request": request})
+
+
 @router.post("/login", response_model=TokenResponse)
 async def login(login_data: LoginRequest):
     """Login endpoint for admin"""

@@ -130,7 +130,59 @@ async def create_person(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid birth_date format, expected YYYY-MM-DD")
 
-    # Create person
+    # Process images first (validate face detection before creating person)
+    uploaded = []
+    embeddings = []
+    valid_images = []
+
+    if images:
+        if len(images) > settings.max_images_per_person:
+            raise HTTPException(status_code=400, detail=f"Maximum {settings.max_images_per_person} images allowed")
+
+        for img in images:
+            if not img.content_type.startswith("image/"):
+                continue
+
+            data = await img.read()
+
+            # Validate image has a face
+            ok, msg = face_service.validate_image(data)
+            if not ok:
+                logger.warning(f"Rasm validatsiyasida xatolik: {msg}")
+                continue
+
+            # Try to extract embedding
+            emb, ok = face_service.process_image_for_registration(data)
+            if ok and emb is not None:
+                valid_images.append((img, data, emb))
+                embeddings.append(emb)
+            else:
+                logger.warning(f"embedding olishda xatolik yuz berdi")
+
+    # If no valid faces found, reject the request
+    if images and not embeddings:
+        raise HTTPException(status_code=400, detail="Rasmda shaxs yuzi aniqlanmadi!")
+
+    # Check if face already exists in database (recognition)
+    if embeddings:
+        for emb in embeddings:
+            similarities, indices = faiss_service.search_similar(emb.reshape(1, -1), k=1)
+            if len(similarities) > 0 and similarities[0] >= settings.similarity_threshold:
+                # Face already exists in database
+                existing_vector_id = int(indices[0])
+                # Find the person with this embedding
+                result = await db.execute(
+                    select(Person, Embedding).join(Embedding).where(Embedding.vector_id == existing_vector_id)
+                )
+                existing = result.first()
+                if existing:
+                    person, _ = existing
+                    raise HTTPException(
+                        status_code=409, 
+                        detail=f"Shaxs bazada mavjud! (JSHSHIR: {person.jshshir}, Name: {person.first_name} {person.last_name}). O'xshashlik: {similarities[0]:.2%}"
+                    )
+
+    # Create person in database only after validating faces and checking recognition
     db_person = Person(
         jshshir=jshshir,
         first_name=first_name,
@@ -148,27 +200,12 @@ async def create_person(
     await db.commit()
     await db.refresh(db_person)
 
-    # Process images if provided
-    uploaded = []
-    embeddings = []
-
-    if images:
-        if len(images) > settings.max_images_per_person:
-            raise HTTPException(status_code=400, detail=f"Maximum {settings.max_images_per_person} images allowed")
-
+    # Save images and embeddings
+    if valid_images:
         person_dir = os.path.join(settings.storage_path, str(db_person.id))
         os.makedirs(person_dir, exist_ok=True)
 
-        for img in images:
-            if not img.content_type.startswith("image/"):
-                continue
-
-            data = await img.read()
-
-            ok, msg = face_service.validate_image(data)
-            if not ok:
-                continue
-
+        for img, data, emb in valid_images:
             ext = os.path.splitext(img.filename)[1]
             filename = f"{uuid.uuid4()}{ext}"
             path = os.path.join(person_dir, filename)
@@ -178,10 +215,7 @@ async def create_person(
 
             uploaded.append(filename)
 
-            emb, ok = face_service.process_image_for_registration(data)
-            if ok:
-                embeddings.append(emb)
-
+        # Save embeddings to FAISS
         if embeddings:
             avg = face_service.average_embeddings(embeddings) if len(embeddings) > 1 else embeddings[0]
             ids = faiss_service.add_vectors(avg.reshape(1, -1))
