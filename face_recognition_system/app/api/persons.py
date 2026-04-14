@@ -163,6 +163,12 @@ async def create_person(
     if images and not embeddings:
         raise HTTPException(status_code=400, detail="Rasmda shaxs yuzi aniqlanmadi!")
 
+    # Check that ALL images had valid faces detected
+    if images:
+        image_files = [img for img in images if img.content_type.startswith("image/")]
+        if image_files and len(valid_images) != len(image_files):
+            raise HTTPException(status_code=400, detail="Ba'zi rasmlarda shaxs yuzi aniqlanmadi! Iltimos, faqat aniq yuzli rasmlar yuklang.")
+
     # Check if face already exists in database (recognition)
     if embeddings:
         for emb in embeddings:

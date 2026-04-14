@@ -2,12 +2,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 import logging
 import os
 
 from app.api.auth import router as auth_router
-from app.core.auth import verify_token
 from app.api.persons import router as persons_router
 from app.api.departments import router as departments_router
 from app.api.faces import router as faces_router
@@ -53,27 +52,8 @@ app.include_router(faces_router)
 
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request):
-    """Main web interface - requires authentication"""
-    # Check for authentication token
-    auth_header = request.headers.get("Authorization")
-    token = None
-    
-    if auth_header and auth_header.startswith("Bearer "):
-        token = auth_header.split(" ")[1]
-    else:
-        # Check query params for token
-        token = request.query_params.get("token")
-    
-    # Verify token
-    if not token:
-        return RedirectResponse(url="/auth/login", status_code=302)
-    
-    try:
-        verify_token(token)
-    except HTTPException:
-        return RedirectResponse(url="/auth/login", status_code=302)
-    
-    # User is authenticated, return main page
+    """Main web interface - authentication handled by client-side JavaScript"""
+    # Return main page - client-side JS will check localStorage for token
     return """
 <!DOCTYPE html>
 <html lang="uz">
@@ -301,9 +281,23 @@ async def read_root(request: Request):
                                     <small class="text-muted">JPG/PNG format, maks 750 KB</small>
                                 </div>
 
-                                <button type="submit" class="btn btn-success w-100">Shaxsni Qo'shish</button>
+                                <button type="submit" class="btn btn-success w-100" id="submitPersonBtn">Shaxsni Qo'shish</button>
                             </form>
-                            <div id="personResult" class="alert" style="display: none;"></div>
+                            <!-- Progress bar for person addition -->
+                            <div id="personProgress" class="mt-3" style="display: none;">
+                                <div class="d-flex justify-content-between mb-1">
+                                    <span>Jarayon davom etmoqda...</span>
+                                    <span id="progressPercent">0%</span>
+                                </div>
+                                <div class="progress" style="height: 25px;">
+                                    <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated" 
+                                         role="progressbar" style="width: 0%" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100">
+                                        Yuklanmoqda...
+                                    </div>
+                                </div>
+                                <small class="text-muted mt-1 d-block">Rasmlar qayta ishlanmoqda, iltimos kuting...</small>
+                            </div>
+                            <div id="personResult" class="alert mt-3" style="display: none;"></div>
                         </div>
                     </div>
                 </div>
@@ -484,7 +478,7 @@ async def read_root(request: Request):
                             const data = await response.json();
                             console.log('Login successful:', data);
                             authToken = data.access_token;
-                            localStorage.setItem('authToken', authToken);
+                            localStorage.setItem('access_token', authToken);
                             console.log('Token stored, switching sections...');
                             
                             const loginSection = document.getElementById('loginSection');
@@ -523,6 +517,18 @@ async def read_root(request: Request):
             }
         });
 
+        // Check if response is unauthorized and redirect to login
+        function handleAuthError(response) {
+            if (response.status === 401) {
+                console.log('Token expired or invalid, redirecting to login...');
+                localStorage.removeItem('access_token');
+                authToken = null;
+                window.location.href = '/auth/login';
+                return true;
+            }
+            return false;
+        }
+
         // Load departments
         async function loadDepartments() {
             try {
@@ -531,6 +537,8 @@ async def read_root(request: Request):
                         'Authorization': 'Bearer ' + authToken,
                     },
                 });
+                
+                if (handleAuthError(response)) return;
                 
                 if (response.ok) {
                     const departments = await response.json();
@@ -564,6 +572,8 @@ async def read_root(request: Request):
                         'Authorization': 'Bearer ' + authToken,
                     },
                 });
+                
+                if (handleAuthError(response)) return;
                 
                 if (response.ok) {
                     const persons = await response.json();
@@ -599,6 +609,8 @@ async def read_root(request: Request):
                     },
                 });
                 
+                if (handleAuthError(response)) return;
+                
                 if (response.ok) {
                     const stats = await response.json();
                     document.getElementById('statsContent').innerHTML = `
@@ -622,6 +634,29 @@ async def read_root(request: Request):
         // Add person
         document.getElementById('personForm').addEventListener('submit', async (e) => {
             e.preventDefault();
+            
+            // Show progress bar and disable submit button
+            const submitBtn = document.getElementById('submitPersonBtn');
+            const progressDiv = document.getElementById('personProgress');
+            const progressBar = document.getElementById('progressBar');
+            const progressPercent = document.getElementById('progressPercent');
+            const resultDiv = document.getElementById('personResult');
+            
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Qayta ishlanmoqda...';
+            progressDiv.style.display = 'block';
+            resultDiv.style.display = 'none';
+            
+            // Simulate progress (since we can't track actual server progress)
+            let progress = 0;
+            let progressInterval = null;
+            progressInterval = setInterval(() => {
+                progress += 5;
+                if (progress > 90) progress = 90; // Cap at 90% until response
+                progressBar.style.width = progress + '%';
+                progressBar.setAttribute('aria-valuenow', progress);
+                progressPercent.textContent = progress + '%';
+            }, 500); // Update every 500ms
             
             const formData = new FormData();
             formData.append('jshshir', document.getElementById('jshshir').value);
@@ -662,8 +697,15 @@ async def read_root(request: Request):
                     },
                     body: formData,
                 });
-
-                const resultDiv = document.getElementById('personResult');
+                
+                // Complete progress to 100%
+                progressBar.style.width = '100%';
+                progressBar.setAttribute('aria-valuenow', 100);
+                progressPercent.textContent = '100%';
+                progressBar.classList.remove('progress-bar-animated');
+                progressBar.textContent = 'Tayyor!';
+                
+                if (handleAuthError(response)) return;
                 if (response.ok) {
                     const result = await response.json();
                     resultDiv.className = 'alert alert-success';
@@ -699,6 +741,12 @@ async def read_root(request: Request):
                 resultDiv.className = 'alert alert-danger';
                 resultDiv.textContent = 'Tarmoq xatoligi: ' + error.message;
                 resultDiv.style.display = 'block';
+            } finally {
+                // Always reset button and hide progress bar
+                if (progressInterval) clearInterval(progressInterval);
+                submitBtn.disabled = false;
+                submitBtn.textContent = "Shaxsni Qo'shish";
+                progressDiv.style.display = 'none';
             }
         });
 
@@ -951,6 +999,8 @@ async def read_root(request: Request):
                     },
                     body: formData,
                 });
+                
+                if (handleAuthError(response)) return;
 
                 const resultDiv = document.getElementById('recognitionResult');
                 const resultContent = document.getElementById('resultContent');
@@ -989,9 +1039,11 @@ async def read_root(request: Request):
         });
 
         // Check for existing token
-        const savedToken = localStorage.getItem('authToken');
+        const savedToken = localStorage.getItem('access_token');
         if (savedToken) {
             authToken = savedToken;
+            // Also update localStorage to ensure consistency
+            localStorage.setItem('access_token', authToken);
             document.getElementById('loginSection').style.display = 'none';
             document.getElementById('mainSection').style.display = 'block';
             loadDepartments();
