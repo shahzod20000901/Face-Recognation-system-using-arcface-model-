@@ -1,0 +1,10 @@
+venv/
+models/
+*.pt
+*.onnx
+*.pth
+*.pkl
+*.run
+__pycache__/
+*.pyc
+.env
