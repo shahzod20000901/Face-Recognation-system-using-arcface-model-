@@ -7,6 +7,7 @@ import logging
 from PIL import Image
 import io
 import base64
+from app.core.gpu_config import gpu_config
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +33,15 @@ class FaceService:
             logger.info("Initializing InsightFace with buffalo_l model")
             self.face_analyzer = insightface.app.FaceAnalysis(name='buffalo_l', root=model_root)
             
+            # Determine GPU usage
+            ctx_id = 0 if gpu_config.gpu_available else -1
+            if ctx_id == 0:
+                logger.info("InsightFace will use GPU for inference")
+            else:
+                logger.warning("InsightFace will use CPU for inference (GPU not available)")
+            
             # Prepare with different parameters for better face detection
-            self.face_analyzer.prepare(ctx_id=0, det_size=(640, 640), det_thresh=0.3)
+            self.face_analyzer.prepare(ctx_id=ctx_id, det_size=(640, 640), det_thresh=0.3)
             
             # Test with a real face-like image to ensure ArcFace is working
             test_image = np.ones((640, 640, 3), dtype=np.uint8) * 128
@@ -48,7 +56,8 @@ class FaceService:
             if test_results:
                 logger.info(f"ArcFace embedding shape: {test_results[0].embedding.shape}")
             
-            logger.info("InsightFace models initialized successfully")
+            provider_info = self.face_analyzer.models.get('detection', {}).get('providers', ['Unknown']) if hasattr(self.face_analyzer, 'models') else ['Unknown']
+            logger.info(f"InsightFace models initialized successfully (Providers: {provider_info})")
         except Exception as e:
             logger.error(f"Error initializing InsightFace models: {e}")
             # Don't raise exception, allow system to work with OpenCV fallback

@@ -3,6 +3,7 @@ import numpy as np
 import faiss
 from typing import List, Tuple, Optional
 from app.core.config import settings
+from app.core.gpu_config import gpu_config
 import logging
 
 logger = logging.getLogger(__name__)
@@ -11,15 +12,22 @@ logger = logging.getLogger(__name__)
 class FAISSService:
     def __init__(self):
         self.index = None
+        self.gpu_index = None
         self.dimension = 512  # ArcFace embedding dimension
         self.index_path = settings.faiss_index_path
         self.current_id = 0
+        self.use_gpu = gpu_config.faiss_gpu_available
+        self.gpu_resources = None
         
         # Create directory if it doesn't exist
         os.makedirs(os.path.dirname(self.index_path), exist_ok=True)
         
         # Initialize or load index
         self._initialize_index()
+        
+        # Move to GPU if available
+        if self.use_gpu:
+            self._move_to_gpu()
     
     def _initialize_index(self):
         """Initialize FAISS index with IndexFlatL2 for simplicity"""
@@ -35,9 +43,37 @@ class FAISSService:
                 self.index = faiss.IndexFlatL2(self.dimension)
                 self.current_id = 0
                 logger.info("Created new IndexFlatL2")
+            
+            # Log GPU status
+            if self.use_gpu:
+                logger.info(f"FAISS GPU is available with {gpu_config.faiss_gpu_count} GPU(s)")
+            else:
+                logger.info("FAISS will use CPU only")
+                
         except Exception as e:
             logger.error(f"Error initializing FAISS index: {e}")
             raise
+    
+    def _move_to_gpu(self):
+        """Move CPU index to GPU"""
+        try:
+            if self.use_gpu and self.index is not None:
+                logger.info("Moving FAISS index to GPU...")
+                self.gpu_resources = faiss.StandardGpuResources()
+                # Use GPU 0 for now
+                self.gpu_index = faiss.index_cpu_to_gpu(self.gpu_resources, 0, self.index)
+                logger.info("FAISS index moved to GPU successfully")
+        except Exception as e:
+            logger.error(f"Error moving FAISS index to GPU: {e}")
+            logger.warning("Falling back to CPU index")
+            self.use_gpu = False
+            self.gpu_index = None
+    
+    def _get_active_index(self):
+        """Get the active index (GPU if available, else CPU)"""
+        if self.use_gpu and self.gpu_index is not None:
+            return self.gpu_index
+        return self.index
     
     def _train_index_if_needed(self, vectors: np.ndarray):
         """Train the index if not already trained"""
@@ -62,14 +98,21 @@ class FAISSService:
             # Generate IDs for new vectors
             ids = list(range(self.current_id, self.current_id + len(vectors)))
             
+            # Get active index
+            active_index = self._get_active_index()
+            
             # Add vectors to index - use simple add for IndexFlatL2
-            self.index.add(vectors)
+            active_index.add(vectors)
             self.current_id += len(vectors)
+            
+            # Sync CPU index if using GPU
+            if self.use_gpu:
+                self.index = faiss.index_gpu_to_cpu(self.gpu_index)
             
             # Save index
             self.save_index()
             
-            logger.info(f"Added {len(vectors)} vectors to FAISS index")
+            logger.info(f"Added {len(vectors)} vectors to FAISS index (GPU: {self.use_gpu})")
             return ids
             
         except Exception as e:
@@ -84,13 +127,16 @@ class FAISSService:
             if len(query_vector.shape) == 1:
                 query_vector = query_vector.reshape(1, -1)
             
+            # Get active index
+            active_index = self._get_active_index()
+            
             # Set search parameters for IVF+PQ
-            if isinstance(self.index, faiss.IndexIVFPQ):
-                nprobe = min(100, self.index.nlist)  # number of clusters to visit
-                self.index.nprobe = nprobe
+            if hasattr(active_index, 'nlist'):
+                nprobe = min(100, active_index.nlist)  # number of clusters to visit
+                active_index.nprobe = nprobe
             
             # Search
-            distances, indices = self.index.search(query_vector, k)
+            distances, indices = active_index.search(query_vector, k)
             
             # Convert L2 distances to cosine similarity
             # For normalized vectors: cosine_similarity = 1 - L2_distance^2 / 2
@@ -121,7 +167,12 @@ class FAISSService:
     
     def get_vector_count(self) -> int:
         """Get the number of vectors in the index"""
-        return self.index.ntotal if self.index else 0
+        active_index = self._get_active_index()
+        return active_index.ntotal if active_index else 0
+    
+    def is_gpu_enabled(self) -> bool:
+        """Check if GPU is being used"""
+        return self.use_gpu and self.gpu_index is not None
     
     def is_empty(self) -> bool:
         """Check if the index is empty"""

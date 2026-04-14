@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 1440
     faiss_index_path: str = os.path.join(PROJECT_ROOT, "storage", "models", "faiss.index")
     storage_path: str = os.path.join(PROJECT_ROOT, "storage", "faces")
-    similarity_threshold: float = 0.6
+    similarity_threshold: float = 0.75
     max_images_per_person: int = 10
     embeddings_per_person: int = 5
 
