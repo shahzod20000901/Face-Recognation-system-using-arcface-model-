@@ -7,6 +7,7 @@ import os
 import uuid
 import aiofiles
 import numpy as np
+import logging
 
 from app.db.database import get_db
 from app.models.person import Person, Department, Embedding
@@ -15,6 +16,7 @@ from app.core.config import settings
 from app.services.face_service import face_service
 from app.services.faiss_service import faiss_service
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/faces", tags=["faces"])
 
 
@@ -28,6 +30,7 @@ class RecognitionResponse(BaseModel):
     full_name: Optional[str] = None
     similarity: Optional[float] = None
     confidence: Optional[float] = None
+    primary_image_base64: Optional[str] = None
     message: str = "Shaxs aniqlanmadi"
 
 
@@ -133,8 +136,11 @@ async def recognize_face(
     current_user: dict = Depends(get_current_user)
 ):
     """Recognize face from uploaded image"""
+    logger.info(f"Recognition request received. Image filename: {image.filename}, Content-Type: {image.content_type}")
+    
     # Validate image
     if not image.content_type.startswith('image/'):
+        logger.error(f"Invalid image content type: {image.content_type}")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File must be an image"
@@ -142,18 +148,23 @@ async def recognize_face(
     
     # Read image data
     image_data = await image.read()
+    logger.info(f"Image data size: {len(image_data)} bytes")
     
     # Validate image size
     if len(image_data) > 750 * 1024:
+        logger.error(f"Image size exceeds limit: {len(image_data)} bytes")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Image size exceeds 750 KB limit"
         )
     
     # Process image for recognition
+    logger.info("Processing image for recognition...")
     embedding, success = face_service.process_image_for_recognition(image_data)
+    logger.info(f"Face detection result: success={success}, embedding is None={embedding is None}")
     
     if not success or embedding is None:
+        logger.warning("Face not detected in image")
         return RecognitionResponse(
             recognized=False,
             message="Yuz aniqlanmadi"
@@ -162,22 +173,27 @@ async def recognize_face(
     # Search in FAISS
     try:
         similarities, indices = faiss_service.search_similar(embedding, k=3)
+        logger.info(f"FAISS search results: similarities={similarities}, indices={indices}, threshold={threshold}")
         
         # Find best match above threshold
         best_similarity = 0
         best_person_id = None
         
         for similarity, vector_id in zip(similarities, indices):
+            logger.info(f"Checking match: similarity={similarity}, vector_id={vector_id}, threshold={threshold}")
             if similarity > threshold and similarity > best_similarity:
                 # Find person by vector_id
                 result = await db.execute(
                     select(Embedding.person_id).where(Embedding.vector_id == int(vector_id))
                 )
                 person_id = result.scalar_one_or_none()
+                logger.info(f"Person ID for vector_id {vector_id}: {person_id}")
                 
                 if person_id:
                     best_similarity = similarity
                     best_person_id = person_id
+        
+        logger.info(f"Best match: person_id={best_person_id}, similarity={best_similarity}")
         
         if best_person_id:
             # Get person details
@@ -192,12 +208,24 @@ async def recognize_face(
                 person, dept_name = row
                 full_name = f"{person.last_name} {person.first_name} {person.middle_name}"
                 
+                # Read primary image and convert to base64
+                primary_image_base64 = None
+                if person.primary_image:
+                    person_dir = os.path.join(settings.storage_path, str(person.id))
+                    primary_image_path = os.path.join(person_dir, person.primary_image)
+                    if os.path.exists(primary_image_path):
+                        async with aiofiles.open(primary_image_path, "rb") as f:
+                            image_data = await f.read()
+                            import base64
+                            primary_image_base64 = base64.b64encode(image_data).decode('utf-8')
+                
                 return RecognitionResponse(
                     recognized=True,
                     person_id=person.id,
                     full_name=full_name,
                     similarity=float(best_similarity),
                     confidence=float(best_similarity),
+                    primary_image_base64=primary_image_base64,
                     message="Shaxs muvaffaqiyatli aniqlandi"
                 )
         

@@ -261,6 +261,7 @@ async def read_root(request: Request):
                                     <!-- Captured Images Preview -->
                                     <div id="capturedImagesContainer" class="mb-2" style="display: none;">
                                         <label class="form-label">Tasvirlangan rasmlar:</label>
+                                        <small class="text-muted d-block mb-1">Rasmni bosish orqali asosiy rasmini tanlang:</small>
                                         <div id="capturedImagesGrid" class="d-flex flex-wrap gap-2"></div>
                                         <small class="text-muted d-block mt-1" id="capturedCount">0 ta rasm</small>
                                     </div>
@@ -669,6 +670,12 @@ async def read_root(request: Request):
             formData.append('position', document.getElementById('position').value);
             formData.append('rank', document.getElementById('rank').value);
 
+            // Add main image selection
+            if (selectedMainImage !== null && selectedMainImageSource) {
+                formData.append('main_image_index', selectedMainImage);
+                formData.append('main_image_source', selectedMainImageSource);
+            }
+
             // Add webcam captured images
             if (capturedImages.length > 0) {
                 capturedImages.forEach((imgData, index) => {
@@ -844,6 +851,9 @@ async def read_root(request: Request):
                 recognitionWebcamContainer.style.display = 'none';
                 recognitionStartCamBtn.style.display = 'inline-block';
 
+                // Clear captured image to ensure file is used
+                recognitionCapturedImage = null;
+
                 // Stop any active stream
                 if (recognitionStream) {
                     recognitionStream.getTracks().forEach(track => track.stop());
@@ -923,6 +933,8 @@ async def read_root(request: Request):
                 img.style.width = '80px';
                 img.style.height = '60px';
                 img.style.objectFit = 'cover';
+                img.style.cursor = 'pointer';
+                img.onclick = function() { selectMainImage(index, 'captured'); };
 
                 const btn = document.createElement('button');
                 btn.type = 'button';
@@ -930,12 +942,53 @@ async def read_root(request: Request):
                 btn.style.padding = '0 4px';
                 btn.style.fontSize = '10px';
                 btn.textContent = '×';
-                btn.onclick = function() { removeCapturedImage(index); };
+                btn.onclick = function(e) { e.stopPropagation(); removeCapturedImage(index); };
 
                 div.appendChild(img);
                 div.appendChild(btn);
                 capturedImagesGrid.appendChild(div);
             });
+        }
+
+        // Main image selection
+        let selectedMainImage = null;
+        let selectedMainImageSource = null; // 'captured' or 'file'
+
+        function selectMainImage(index, source) {
+            selectedMainImage = index;
+            selectedMainImageSource = source;
+            
+            // Update visual feedback
+            if (source === 'captured') {
+                const images = capturedImagesGrid.querySelectorAll('img');
+                images.forEach((img, i) => {
+                    if (i === index) {
+                        img.style.border = '3px solid #0d6efd';
+                        img.style.boxShadow = '0 0 10px rgba(13, 110, 253, 0.5)';
+                    } else {
+                        img.style.border = '2px solid #28a745';
+                        img.style.boxShadow = 'none';
+                    }
+                });
+                // Clear file selection
+                if (personImagesInput.files.length > 0) {
+                    const filePreview = document.getElementById('personFilePreview');
+                    filePreview.innerHTML = personImagesInput.files.length + ' ta fayl tanlandi';
+                }
+            } else if (source === 'file') {
+                // For file uploads, we'll handle this differently
+                const files = personImagesInput.files;
+                if (files && files[index]) {
+                    const filePreview = document.getElementById('personFilePreview');
+                    filePreview.innerHTML = `<strong>${files[index].name}</strong> - Asosiy rasm sifatida tanlandi`;
+                    // Clear captured selection
+                    const images = capturedImagesGrid.querySelectorAll('img');
+                    images.forEach(img => {
+                        img.style.border = '2px solid #28a745';
+                        img.style.boxShadow = 'none';
+                    });
+                }
+            }
         }
 
         // Remove captured image
@@ -954,7 +1007,35 @@ async def read_root(request: Request):
         personImagesInput.addEventListener('change', (e) => {
             const files = e.target.files;
             if (files.length > 0) {
-                personFilePreview.textContent = files.length + ' ta fayl tanlandi';
+                let previewHtml = files.length + ' ta fayl tanlandi<br>';
+                previewHtml += '<small class="text-muted">Rasmni bosish orqali asosiy rasmini tanlang:</small><br>';
+                previewHtml += '<div class="d-flex flex-wrap gap-2 mt-1">';
+                
+                for (let i = 0; i < files.length; i++) {
+                    const file = files[i];
+                    if (file.type.startsWith('image/')) {
+                        const url = URL.createObjectURL(file);
+                        previewHtml += `
+                            <div class="position-relative" style="cursor: pointer;" onclick="selectMainImage(${i}, 'file')">
+                                <img src="${url}" class="rounded" style="width: 80px; height: 60px; object-fit: cover; border: 2px solid #6c757d;">
+                                <span class="position-absolute top-0 start-0 badge bg-secondary" style="font-size: 10px; padding: 2px 4px;">${i + 1}</span>
+                            </div>
+                        `;
+                    }
+                }
+                previewHtml += '</div>';
+                personFilePreview.innerHTML = previewHtml;
+                
+                // Reset main image selection when files change
+                selectedMainImage = null;
+                selectedMainImageSource = null;
+                
+                // Clear captured selection visual feedback
+                const images = capturedImagesGrid.querySelectorAll('img');
+                images.forEach(img => {
+                    img.style.border = '2px solid #28a745';
+                    img.style.boxShadow = 'none';
+                });
             }
         });
 
@@ -1008,11 +1089,23 @@ async def read_root(request: Request):
                 if (response.ok) {
                     const result = await response.json();
                     if (result.recognized) {
+                        let imageHtml = '';
+                        if (result.primary_image_base64) {
+                            imageHtml = `
+                                <div class="mt-3">
+                                    <p><strong>Asosiy rasm:</strong></p>
+                                    <img src="data:image/jpeg;base64,${result.primary_image_base64}" 
+                                         class="img-fluid rounded" 
+                                         style="max-width: 200px; max-height: 200px; object-fit: cover;">
+                                </div>
+                            `;
+                        }
                         resultContent.innerHTML = `
                             <p><strong class="text-success">Shaxs aniqlandi!</strong></p>
                             <p><strong>F.I.O.:</strong> ${result.full_name}</p>
                             <p><strong>O'xshashlik:</strong> ${(result.similarity * 100).toFixed(2)}%</p>
                             <p><strong>ID:</strong> ${result.person_id}</p>
+                            ${imageHtml}
                         `;
                     } else {
                         resultContent.innerHTML = `

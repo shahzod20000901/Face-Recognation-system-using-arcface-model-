@@ -75,6 +75,7 @@ class PersonUpdate(BaseModel):
 class PersonResponse(PersonBase):
     id: int
     image_count: int
+    primary_image: Optional[str] = None
     created_at: datetime
     updated_at: Optional[datetime] = None
     department_name: Optional[str] = None
@@ -99,6 +100,8 @@ async def create_person(
     position: str = Form(...),
     rank: str = Form(...),
     images: List[UploadFile] = File(default=[]),
+    main_image_index: Optional[int] = Form(None),
+    main_image_source: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
@@ -228,6 +231,14 @@ async def create_person(
             db.add(Embedding(person_id=db_person.id, vector_id=ids[0]))
 
         db_person.image_count = len(uploaded)
+        
+        # Set primary image based on user selection
+        if main_image_index is not None and main_image_source and main_image_index < len(uploaded):
+            db_person.primary_image = uploaded[main_image_index]
+        elif len(uploaded) > 0:
+            # Default to first image if no selection
+            db_person.primary_image = uploaded[0]
+        
         await db.commit()
 
     return {
