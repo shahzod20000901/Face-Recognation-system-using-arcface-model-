@@ -353,8 +353,8 @@ async def read_root(request: Request):
                                 </div>
                                 <div class="mb-3">
                                     <label for="threshold" class="form-label">O'xshashlik chegarasi</label>
-                                    <input type="range" class="form-range" id="threshold" min="0.1" max="1.0" step="0.1" value="0.6">
-                                    <small class="text-muted">Qiymat: <span id="thresholdValue">0.6</span></small>
+                                    <input type="range" class="form-range" id="threshold" min="0.1" max="1.0" step="0.1" value="0.5">
+                                    <small class="text-muted">Qiymat: <span id="thresholdValue">0.5</span></small>
                                 </div>
                                 <button type="submit" class="btn btn-primary w-100" id="recognitionSubmitBtn" disabled>Aniqlash</button>
                             </form>

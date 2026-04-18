@@ -107,8 +107,9 @@ async def rebuild_all_embeddings():
                 # Average embeddings
                 avg_embedding = face_service.average_embeddings(embeddings) if len(embeddings) > 1 else embeddings[0]
                 
-                # Add to FAISS
-                ids = faiss_service.add_vectors(avg_embedding.reshape(1, -1))
+                # Add to FAISS with person_id mapping
+                person_ids = [person.id]
+                ids = faiss_service.add_vectors(avg_embedding.reshape(1, -1), person_ids)
                 
                 # Save to database
                 for vector_id in ids:

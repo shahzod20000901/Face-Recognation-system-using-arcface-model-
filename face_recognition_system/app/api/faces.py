@@ -102,9 +102,10 @@ async def register_face(
             detail="No valid face images found"
         )
     
-    # Add embeddings to FAISS
+    # Add embeddings to FAISS with person_id mapping
     embedding_array = np.array(valid_embeddings)
-    vector_ids = faiss_service.add_vectors(embedding_array)
+    person_ids = [person_id] * len(valid_embeddings)
+    vector_ids = faiss_service.add_vectors(embedding_array, person_ids)
     
     # Save embedding metadata to database
     embeddings_added = 0

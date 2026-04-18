@@ -155,12 +155,16 @@ async def create_person(
                 continue
 
             # Try to extract embedding
+            logger.info(f"Processing image {len(embeddings)+1} for embedding extraction...")
             emb, ok = face_service.process_image_for_registration(data)
             if ok and emb is not None:
                 valid_images.append((img, data, emb))
                 embeddings.append(emb)
+                logger.info(f"Image {len(embeddings)} processed successfully, embedding shape: {emb.shape}")
             else:
                 logger.warning(f"embedding olishda xatolik yuz berdi")
+        
+        logger.info(f"Image processing loop completed. Total embeddings: {len(embeddings)}")
 
     # If no valid faces found, reject the request
     if images and not embeddings:
@@ -173,9 +177,12 @@ async def create_person(
             raise HTTPException(status_code=400, detail="Ba'zi rasmlarda shaxs yuzi aniqlanmadi! Iltimos, faqat aniq yuzli rasmlar yuklang.")
 
     # Check if face already exists in database (recognition)
+    logger.info(f"Checking {len(embeddings)} embeddings for duplicates in FAISS...")
     if embeddings:
-        for emb in embeddings:
+        for i, emb in enumerate(embeddings):
+            logger.info(f"Searching embedding {i+1}/{len(embeddings)} in FAISS...")
             similarities, indices = faiss_service.search_similar(emb.reshape(1, -1), k=1)
+            logger.info(f"FAISS search result: similarities={similarities}, indices={indices}")
             if len(similarities) > 0 and similarities[0] >= settings.similarity_threshold:
                 # Face already exists in database
                 existing_vector_id = int(indices[0])
@@ -190,8 +197,11 @@ async def create_person(
                         status_code=409, 
                         detail=f"Shaxs bazada mavjud! (JSHSHIR: {person.jshshir}, Name: {person.first_name} {person.last_name}). O'xshashlik: {similarities[0]:.2%}"
                     )
+        
+        logger.info("Duplicate check completed - no duplicates found")
 
     # Create person in database only after validating faces and checking recognition
+    logger.info(f"Creating person in database with JSHSHIR: {jshshir}")
     db_person = Person(
         jshshir=jshshir,
         first_name=first_name,
@@ -206,8 +216,11 @@ async def create_person(
         image_count=0
     )
     db.add(db_person)
+    logger.info("Person added to session, committing...")
     await db.commit()
+    logger.info(f"Database commit successful, person ID: {db_person.id}")
     await db.refresh(db_person)
+    logger.info("Person refreshed from database")
 
     # Save images and embeddings
     if valid_images:
@@ -226,9 +239,13 @@ async def create_person(
 
         # Save embeddings to FAISS
         if embeddings:
+            logger.info(f"Averaging {len(embeddings)} embeddings for FAISS")
             avg = face_service.average_embeddings(embeddings) if len(embeddings) > 1 else embeddings[0]
-            ids = faiss_service.add_vectors(avg.reshape(1, -1))
+            logger.info(f"Adding averaged embedding to FAISS for person {db_person.id}")
+            ids = faiss_service.add_vectors(avg.reshape(1, -1), [db_person.id])
+            logger.info(f"FAISS returned vector_id: {ids[0]}")
             db.add(Embedding(person_id=db_person.id, vector_id=ids[0]))
+            logger.info(f"Database embedding record added")
 
         db_person.image_count = len(uploaded)
         

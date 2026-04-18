@@ -33,35 +33,18 @@ class FaceService:
             logger.info("Initializing InsightFace with buffalo_l model")
             self.face_analyzer = insightface.app.FaceAnalysis(name='buffalo_l', root=model_root)
             
-            # Determine GPU usage
-            ctx_id = 0 if gpu_config.gpu_available else -1
-            if ctx_id == 0:
-                logger.info("InsightFace will use GPU for inference")
-            else:
-                logger.warning("InsightFace will use CPU for inference (GPU not available)")
+            # Force CPU-only mode for stability on RTX 5070
+            # GPU mode causes segfaults with repeated inference
+            ctx_id = -1  # CPU only
+            logger.info("InsightFace using CPU-only mode for stability")
             
-            # Prepare with different parameters for better face detection
+            # Prepare with 640x640 det_size and lower threshold for better detection
             self.face_analyzer.prepare(ctx_id=ctx_id, det_size=(640, 640), det_thresh=0.3)
             
-            # Test with a real face-like image to ensure ArcFace is working
-            test_image = np.ones((640, 640, 3), dtype=np.uint8) * 128
-            # Add a simple face-like pattern
-            cv2.circle(test_image, (320, 320), 100, (200, 180, 160), -1)
-            cv2.circle(test_image, (280, 300), 15, (50, 50, 50), -1)
-            cv2.circle(test_image, (360, 300), 15, (50, 50, 50), -1)
-            
-            test_results = self.face_analyzer.get(test_image)
-            logger.info(f"ArcFace model test: {len(test_results)} faces detected")
-            
-            if test_results:
-                logger.info(f"ArcFace embedding shape: {test_results[0].embedding.shape}")
-            
-            provider_info = self.face_analyzer.models.get('detection', {}).get('providers', ['Unknown']) if hasattr(self.face_analyzer, 'models') else ['Unknown']
-            logger.info(f"InsightFace models initialized successfully (Providers: {provider_info})")
+            logger.info("InsightFace models initialized successfully")
         except Exception as e:
             logger.error(f"Error initializing InsightFace models: {e}")
-            # Don't raise exception, allow system to work with OpenCV fallback
-            logger.warning("Continuing with OpenCV fallback only")
+            raise
     
     def detect_faces(self, image: np.ndarray) -> List[Dict]:
         """Detect faces in an image"""
@@ -83,11 +66,95 @@ class FaceService:
             logger.error(f"Error detecting faces: {e}")
             return []
     
+    def _is_pre_cropped_face(self, image: np.ndarray) -> bool:
+        """Detect if image is pre-cropped aligned face (e.g., ms1m_112x112)"""
+        height, width = image.shape[:2]
+        # ms1m_112x112 and similar datasets have small, square, pre-aligned faces
+        return height == 112 and width == 112
+    
+    def _extract_from_cropped_face(self, image: np.ndarray) -> Optional[np.ndarray]:
+        """Extract embedding directly from pre-cropped face image without detection"""
+        try:
+            import cv2
+            
+            # Ensure image is 112x112 (ArcFace input size)
+            if image.shape[:2] != (112, 112):
+                image = cv2.resize(image, (112, 112))
+            
+            # Method 1: Pad image to 640x640 to help detector find the face
+            try:
+                import gc
+                # Create a larger canvas with the face in center (640x640 matches det_size)
+                # This helps the detector which expects some context around the face
+                target_size = 640
+                padded = np.zeros((target_size, target_size, 3), dtype=np.uint8)
+                y_offset = (target_size - 112) // 2
+                x_offset = (target_size - 112) // 2
+                padded[y_offset:y_offset+112, x_offset:x_offset+112] = image
+                
+                # Use default threshold (don't change it - causes segfault)
+                faces = self.face_analyzer.get(padded)
+                
+                # Clean up padded image memory
+                del padded
+                gc.collect()
+                
+                if faces and len(faces) > 0:
+                    face = faces[0]
+                    if hasattr(face, 'embedding') and face.embedding is not None:
+                        logger.info(f"Successfully extracted embedding using padded 640x640 method (det_score: {face.det_score:.3f})")
+                        return face.embedding
+            except Exception as e:
+                logger.debug(f"Padded 640x640 method failed: {e}")
+            
+            # Method 2: Try recognition model directly if available
+            try:
+                if hasattr(self.face_analyzer, 'models') and 'recognition' in self.face_analyzer.models:
+                    rec_model = self.face_analyzer.models['recognition']
+                    
+                    # The recognition model expects preprocessed input
+                    # Try calling it with the image directly
+                    if hasattr(rec_model, 'forward'):
+                        import torch
+                        # Convert to format expected by model
+                        img_input = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                        img_input = (img_input.astype(np.float32) - 127.5) / 127.5
+                        # Add batch and channel dimensions
+                        img_input = np.transpose(img_input, (2, 0, 1))  # HWC to CHW
+                        img_input = np.expand_dims(img_input, axis=0)  # Add batch
+                        
+                        # Convert to tensor if using PyTorch backend
+                        if hasattr(rec_model, 'session'):  # ONNX Runtime
+                            embedding = rec_model.forward(img_input)
+                            if embedding is not None:
+                                logger.info(f"Successfully extracted embedding using rec_model.forward()")
+                                return embedding
+            except Exception as e:
+                logger.debug(f"Direct recognition model method failed: {e}")
+            
+            logger.warning("All methods failed to extract embedding from cropped face")
+            return None
+            
+        except Exception as e:
+            logger.error(f"Error extracting from cropped face: {e}")
+            return None
+    
     def extract_embedding(self, image: np.ndarray) -> Optional[np.ndarray]:
         """Extract face embedding from image"""
         try:
+            # Check if pre-cropped image first
+            is_cropped = self._is_pre_cropped_face(image)
+            
             # Detect faces first
             faces = self.detect_faces(image)
+            
+            # For pre-cropped images with no detection, try direct extraction
+            if not faces and is_cropped:
+                logger.info(f"No detection on pre-cropped {image.shape[1]}x{image.shape[0]} image - using direct extraction")
+                embedding = self._extract_from_cropped_face(image)
+                if embedding is not None:
+                    return embedding / np.linalg.norm(embedding)
+                return None
             
             if not faces:
                 return None
@@ -95,8 +162,16 @@ class FaceService:
             # Get best face (highest detection score)
             best_face = max(faces, key=lambda f: f['det_score'])
             
-            # Check if detection score is good enough
+            # Use lenient threshold for all images to avoid missing detections
             if best_face['det_score'] < 0.3:
+                # For pre-cropped images, try padded extraction as fallback
+                if is_cropped:
+                    logger.info(f"Low detection score on pre-cropped image ({best_face['det_score']:.3f}) - trying padded extraction")
+                    embedding = self._extract_from_cropped_face(image)
+                    if embedding is not None:
+                        return embedding / np.linalg.norm(embedding)
+                
+                logger.warning(f"Low detection score: {best_face['det_score']:.3f} (threshold: 0.3)")
                 return None
             
             # Return embedding
@@ -125,83 +200,41 @@ class FaceService:
             # Detect faces with InsightFace first
             faces = self.detect_faces(image)
             
+            # Check if this is a pre-cropped face image
+            is_cropped = self._is_pre_cropped_face(image)
+            
+            if not faces and is_cropped:
+                # For pre-cropped aligned faces (ms1m_112x112), detection may fail
+                # Try to extract embedding directly using the recognition model
+                logger.info(f"Detection failed on pre-cropped {image.shape[1]}x{image.shape[0]} image - trying direct embedding extraction")
+                embedding = self._extract_from_cropped_face(image)
+                if embedding is not None:
+                    # Normalize embedding
+                    embedding = embedding / np.linalg.norm(embedding)
+                    return embedding, True
+                else:
+                    logger.error("Direct embedding extraction failed for pre-cropped image")
+                    return None, False
+            
             if not faces:
-                logger.warning("InsightFace failed to detect faces, trying OpenCV...")
-                # Try OpenCV fallback for face detection
-                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-                opencv_faces = face_cascade.detectMultiScale(
-                    gray, scaleFactor=1.05, minNeighbors=2, minSize=(15, 15)
-                )
-                
-                if len(opencv_faces) == 0:
-                    logger.warning("No face detected in image with either method")
-                    # No face detected in image
-                    logger.error("No face detected in image - cannot create embedding")
-                    return None, False
-                
-                # Use OpenCV detected face coordinates, but process full image with InsightFace
-                x, y, w, h = opencv_faces[0]
-                logger.info(f"OpenCV detected face at: x={x}, y={y}, w={w}, h={h}")
-                
-                # Try to get embedding using ArcFace model
-                try:
-                    # Method 1: Extract face region and process with ArcFace
-                    face_region = image[y:y+h, x:x+w]
-                    
-                    # Resize to standard ArcFace input size
-                    face_region_resized = cv2.resize(face_region, (112, 112))
-                    
-                    # Direct ArcFace embedding extraction
-                    try:
-                        # Get the recognition model directly
-                        if hasattr(self.face_analyzer, 'models') and 'recognition' in self.face_analyzer.models:
-                            recognition_model = self.face_analyzer.models['recognition']
-                            # Preprocess face for ArcFace
-                            face_input = cv2.cvtColor(face_region_resized, cv2.COLOR_BGR2RGB)
-                            face_input = face_input.astype(np.float32)
-                            face_input = (face_input - 127.5) / 127.5  # Normalize to [-1, 1]
-                            face_input = np.transpose(face_input, (2, 0, 1))  # HWC to CHW
-                            face_input = np.expand_dims(face_input, axis=0)  # Add batch dimension
-                            
-                            # Extract embedding using forward method
-                            embedding = recognition_model.forward(face_input)
-                            embedding = embedding / np.linalg.norm(embedding)
-                            logger.info(f"Successfully extracted embedding using direct ArcFace - shape: {embedding.shape}")
-                            return embedding, True
-                    except Exception as e:
-                        logger.warning(f"Direct ArcFace failed: {e}")
-                    
-                    # Method 2: Use InsightFace with the face region
-                    face_results = self.face_analyzer.get(face_region_resized)
-                    if face_results and len(face_results) > 0:
-                        embedding = face_results[0].embedding
-                        embedding = embedding / np.linalg.norm(embedding)
-                        logger.info(f"Successfully extracted embedding using InsightFace - shape: {embedding.shape}")
-                        return embedding, True
-                    
-                    # Method 3: Try with larger face region
-                    larger_region = cv2.resize(face_region, (224, 224))
-                    face_results = self.face_analyzer.get(larger_region)
-                    if face_results and len(face_results) > 0:
-                        embedding = face_results[0].embedding
-                        embedding = embedding / np.linalg.norm(embedding)
-                        logger.info(f"Successfully extracted embedding using InsightFace (224x224) - shape: {embedding.shape}")
-                        return embedding, True
-                    
-                    logger.warning("ArcFace embedding extraction failed - no faces detected")
-                    return None, False
-                    
-                except Exception as e:
-                    logger.error(f"Error extracting embedding with ArcFace: {e}")
-                    return None, False
+                logger.warning("InsightFace failed to detect faces - rejecting image for registration")
+                logger.error("No face detected in image - cannot create embedding")
+                return None, False
             
             # InsightFace detected faces - use original logic
             best_face = max(faces, key=lambda f: f['det_score'])
             
-            # Check if detection score is good enough
-            if best_face['det_score'] < 0.3:  # Lower threshold for better detection
-                logger.warning(f"Low detection score: {best_face['det_score']}")
+            # Use lenient threshold for all images
+            if best_face['det_score'] < 0.3:
+                # For pre-cropped images, try padded extraction as fallback
+                if is_cropped:
+                    logger.info(f"Low detection score ({best_face['det_score']:.3f}) - trying padded extraction")
+                    embedding = self._extract_from_cropped_face(image)
+                    if embedding is not None:
+                        embedding = embedding / np.linalg.norm(embedding)
+                        return embedding, True
+                
+                logger.warning(f"Low detection score: {best_face['det_score']:.3f} (threshold: 0.3)")
                 return None, False
             
             # Extract embedding
@@ -280,6 +313,12 @@ class FaceService:
             
             # Check image size
             height, width = image.shape[:2]
+            
+            # Special handling for pre-cropped aligned faces (ms1m_112x112 format)
+            if height == 112 and width == 112:
+                logger.info(f"Pre-cropped aligned face detected ({width}x{height}) - accepting for embedding extraction")
+                return True, "Pre-cropped face image accepted"
+            
             if height < 100 or width < 100:
                 return False, "Image too small (minimum 100x100)"
             
